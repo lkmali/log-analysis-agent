@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { cookies } from "next/headers";
 import { asUser } from "./db";
+import { cookieSecure } from "@/lib/cookies";
 
 export const SESSION_COOKIE = "sre_session";
 const BCRYPT_ROUNDS = 12;
@@ -50,7 +51,7 @@ export async function startSession(userId: string) {
   });
   (await cookies()).set(SESSION_COOKIE, token, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: cookieSecure(),
     sameSite: "lax",
     path: "/",
     expires: expiresAt,

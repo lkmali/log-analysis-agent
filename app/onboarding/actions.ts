@@ -6,6 +6,7 @@ import { createOrganizationSchema } from "@/backend/validation";
 import { getSessionUser } from "@/lib/auth";
 import { asUser } from "@/lib/db";
 import { ACTIVE_ORG_COOKIE } from "@/lib/session";
+import { cookieSecure } from "@/lib/cookies";
 
 export interface OnboardingState {
   error?: string;
@@ -36,7 +37,7 @@ export async function createOrganization(_prev: OnboardingState, formData: FormD
   (await cookies()).set(ACTIVE_ORG_COOKIE, orgId, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: cookieSecure(),
     path: "/",
   });
   redirect("/overview");
