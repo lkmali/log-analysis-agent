@@ -52,7 +52,7 @@ export function logInvestigatorTools(
   return {
     async get_incident() {
       const { rows } = await pool.query(
-        `select i.id, i.title, i.severity, i.status, i.environment, i.service_name, i.occurrences,
+        `select i.id, i.fingerprint, i.title, i.severity, i.status, i.environment, i.service_name, i.occurrences,
                 i.first_seen, i.last_seen, s.source_name as log_group, s.service_name as source_service,
                 c.region
            from public.incidents i
@@ -64,6 +64,18 @@ export function logInvestigatorTools(
       const incident = rows[0];
       if (!incident) throw new ToolError("Incident not found.");
       incident.title = cleanLine(incident.title);
+      const fingerprint: string = incident.fingerprint;
+      delete incident.fingerprint;
+      if (fingerprint.startsWith("sensitive:")) {
+        incident.kind = "sensitive_data_in_logs";
+        incident.guidance =
+          "This incident is not an exception: the application wrote a secret or personal value to its logs " +
+          "(the value is redacted as [REDACTED:<TYPE>] in every event you see). Treat it as a code defect. Use the " +
+          "surrounding text of the stored event and search_logs to identify the log statement, logger call, or " +
+          "request/response/config dump that emits it, and the service that owns it. When a candidate repository " +
+          "is that service, set fixable_in_code to true: the fix is to stop logging the value (remove the field, " +
+          "mask it, or add it to the logger's redaction list), not to change infrastructure.";
+      }
 
       // Candidate repositories: explicitly mapped to this log source/service first, then all enabled repos.
       const { rows: repositories } = await pool.query(

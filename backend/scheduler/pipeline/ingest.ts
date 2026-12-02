@@ -42,7 +42,14 @@ interface ErrorGroup {
 interface PiiAggregate extends Finding {
   stream?: string;
   eventId: string;
+  first: Date;
+  last: Date;
+  /** Redacted copy of the first line that contained it: the investigator's lead to the logging code. */
+  excerpt: string;
 }
+
+/** Incident fingerprint for "this log source writes <type> to its logs". */
+export const sensitiveFingerprint = (logSourceId: string, type: SensitiveType) => `sensitive:${logSourceId}:${type}`;
 
 export interface IngestStats {
   events: number;
@@ -67,10 +74,17 @@ export function analyzeEvents(source: SourceContext, events: RawEvent[], opts: I
     const scan = scanSensitive(e.message, opts.enabledTypes);
     if (source.piiScan && scan.findings.length > 0) {
       piiEvents++;
+      const time = new Date(e.timestamp);
       for (const f of scan.findings) {
         const agg = pii.get(f.type);
-        if (agg) agg.count += f.count;
-        else pii.set(f.type, { ...f, stream: e.logStream, eventId: e.eventId });
+        if (agg) {
+          agg.count += f.count;
+          if (time < agg.first) agg.first = time;
+          if (time > agg.last) agg.last = time;
+        } else {
+          pii.set(f.type, { ...f, stream: e.logStream, eventId: e.eventId, first: time, last: time,
+                            excerpt: scan.redacted.slice(0, EXCERPT_CHARS) });
+        }
       }
     }
 
@@ -191,6 +205,38 @@ export async function persistAnalysis(
        f.stream ?? null, f.eventId],
     );
     const label = SENSITIVE_LABEL[f.type];
+
+    // Logging a secret/PII value is a code defect: open an incident for it so the AI workflow
+    // (investigate -> draft PR) picks it up like any other error.
+    const { rows } = await client.query<{ id: string; inserted: boolean }>(
+      `insert into public.incidents (organization_id, fingerprint, title, severity, environment, service_name,
+                                     log_source_id, repository_id, first_seen, last_seen, occurrences)
+       values ($1, $2, $3, $4, $5, $6, $7,
+               (select m.repository_id from public.repository_mappings m
+                 where m.organization_id = $1 and (m.log_source_id = $7 or m.service_name = $6) limit 1),
+               $8, $9, $10)
+       on conflict (organization_id, fingerprint) do update set
+         last_seen     = greatest(public.incidents.last_seen, excluded.last_seen),
+         occurrences   = public.incidents.occurrences + excluded.occurrences,
+         severity      = greatest(public.incidents.severity, excluded.severity),
+         repository_id = coalesce(public.incidents.repository_id, excluded.repository_id),
+         status        = case when public.incidents.status = 'resolved' then 'new'::public.incident_status
+                              else public.incidents.status end
+       returning id, (xmax = 0) as inserted`,
+      [source.organizationId, sensitiveFingerprint(source.id, f.type), `${label} written to application logs`,
+       f.severity, source.environment, source.serviceName, source.id, f.first, f.last, f.count],
+    );
+    const incident = rows[0]!;
+    stats.incidentsTouched++;
+    if (incident.inserted) stats.newIncidents++;
+    await client.query(
+      `insert into public.incident_events (organization_id, incident_id, log_source_id, event_time, log_stream,
+                                           provider_event_id, message_excerpt)
+       select $1, $2, $3, $4, $5, $6, $7
+        where (select count(*) from public.incident_events where incident_id = $2) < 200`,
+      [source.organizationId, incident.id, source.id, f.first, f.stream ?? null, f.eventId, f.excerpt],
+    );
+
     if (await raiseAlert(client, {
       organizationId: source.organizationId,
       kind: f.category === "secret" ? "secret_detected" : "pii_detected",
@@ -204,6 +250,7 @@ export async function persistAnalysis(
         "Values were redacted before storage. Fix the code that logs this field.",
       ].filter(Boolean).join("\n"),
       dedupKey: `pii:${source.id}:${f.type}`,
+      incidentId: incident.id,
       logSourceId: source.id,
       occurrences: f.count,
       details: { piiType: f.type, category: f.category },
